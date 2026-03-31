@@ -11,6 +11,9 @@ Subnet Sorter - группирует подсети по иерархии вло
     10.178.120.64/26
     192.168.0.0/16
     ...
+
+Если рядом с input_file (или в output_file.xlsx) существует лист
+"уникальные подсети" — эти подсети автоматически исключаются из группировки.
 """
 
 import sys
@@ -26,251 +29,285 @@ except ImportError:
     EXCEL_AVAILABLE = False
 
 
-def load_subnets(filepath: str) -> list[ipaddress.IPv4Network]:
-    """Загружает подсети из файла."""
+UNIQUE_SHEET = "уникальные подсети"   # имя листа с исключениями (без учёта регистра)
+
+DEPTH_COLORS = [
+    "D9EAD3",  # depth 0 — light green
+    "C9DAF8",  # depth 1 — light blue
+    "FCE5CD",  # depth 2 — light orange
+    "EAD1DC",  # depth 3 — light pink
+    "FFF2CC",  # depth 4 — light yellow
+]
+
+_THIN = Side(style="thin", color="888888")
+BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Утилиты
+# ──────────────────────────────────────────────────────────────────────────────
+
+def parse_subnet(value: str):
+    try:
+        return ipaddress.ip_network(str(value).strip(), strict=False)
+    except ValueError:
+        return None
+
+
+def cell_fill(hex_color: str) -> PatternFill:
+    return PatternFill("solid", fgColor=hex_color)
+
+
+def styled_cell(ws, row, col, value, bg, fg="000000", bold=False,
+                halign="center", valign="center"):
+    c = ws.cell(row=row, column=col, value=value)
+    c.font = Font(bold=bold, color=fg)
+    c.fill = cell_fill(bg)
+    c.alignment = Alignment(horizontal=halign, vertical=valign)
+    c.border = BORDER
+    return c
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Загрузка данных
+# ──────────────────────────────────────────────────────────────────────────────
+
+def load_subnets_txt(filepath: str) -> list:
+    """Читает подсети из текстового файла."""
     networks = []
     with open(filepath, "r", encoding="utf-8") as f:
-        for line_num, line in enumerate(f, 1):
-            line = line.strip()
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
             if not line or line.startswith("#"):
                 continue
-            # Берём только часть с подсетью (если строка содержит доп. данные)
-            parts = line.split()
-            subnet_str = parts[-1] if parts else ""
-            try:
-                net = ipaddress.ip_network(subnet_str, strict=False)
+            net = parse_subnet(line.split()[-1])  # берём последнее слово
+            if net:
                 networks.append(net)
-            except ValueError:
-                print(f"  [!] Строка {line_num}: не удалось разобрать '{subnet_str}', пропускаем.")
+            else:
+                print(f"  [!] Строка {lineno}: не удалось разобрать '{line}', пропущено.")
     return networks
 
 
-def build_hierarchy(networks: list[ipaddress.IPv4Network]) -> dict:
+def load_unique_subnets_xlsx(xlsx_path: str) -> tuple[set, str | None]:
     """
-    Строит иерархию вложенности подсетей.
-    Возвращает словарь: parent_net -> [child_nets]
-    Подсети без родителя помещаются в группу None.
+    Ищет лист UNIQUE_SHEET в xlsx_path.
+    Возвращает (set[IPv4Network], имя_листа) или (set(), None).
     """
-    # Сортируем по префиксу (от наибольшей сети к наименьшей)
+    empty: tuple[set, None] = (set(), None)
+    if not Path(xlsx_path).exists():
+        return empty
+    try:
+        wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
+    except Exception as e:
+        print(f"  [!] Не удалось открыть {xlsx_path}: {e}")
+        return empty
+
+    found_name = None
+    for name in wb.sheetnames:
+        if name.strip().lower() == UNIQUE_SHEET.lower():
+            found_name = name
+            break
+
+    if not found_name:
+        wb.close()
+        return empty
+
+    unique: set = set()
+    ws = wb[found_name]
+    for row in ws.iter_rows(values_only=True):
+        for cell_val in row:
+            net = parse_subnet(cell_val) if cell_val is not None else None
+            if net:
+                unique.add(net)
+
+    wb.close()
+    print(f"  Найдено уникальных подсетей для исключения: {len(unique)}"
+          f"  (лист «{found_name}» в {xlsx_path})")
+    return unique, found_name
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Иерархия
+# ──────────────────────────────────────────────────────────────────────────────
+
+def build_hierarchy(networks: list):
     sorted_nets = sorted(networks, key=lambda n: (n.prefixlen, n.network_address))
+    parent_of = {}
+    for net in sorted_nets:
+        best = None
+        for cand in sorted_nets:
+            if cand != net and net.subnet_of(cand):
+                if best is None or cand.prefixlen > best.prefixlen:
+                    best = cand
+        parent_of[net] = best
 
-    # Для каждой подсети найдём ближайшего родителя
-    parent_of = {}  # net -> direct_parent или None
-
-    for i, net in enumerate(sorted_nets):
-        parent_of[net] = None
-        # Ищем наиближайшего родителя среди уже обработанных
-        best_parent = None
-        for candidate in sorted_nets:
-            if candidate == net:
-                continue
-            if net.subnet_of(candidate):
-                # candidate содержит net
-                if best_parent is None or candidate.prefixlen > best_parent.prefixlen:
-                    best_parent = candidate
-        parent_of[net] = best_parent
-
-    # Строим дерево: только прямые родители верхнего уровня
-    # Группа = корневая подсеть + все её потомки
-    children = defaultdict(list)
+    children: dict = defaultdict(list)
     roots = []
-
-    for net, parent in parent_of.items():
-        if parent is None:
-            roots.append(net)
-        else:
-            children[parent].append(net)
+    for net, par in parent_of.items():
+        (roots if par is None else children[par]).append(net)
 
     return roots, children, parent_of
 
 
-def get_all_descendants(net, children: dict) -> list[ipaddress.IPv4Network]:
-    """Рекурсивно собирает всех потомков подсети."""
+def get_descendants(net, children: dict) -> list:
     result = []
     for child in sorted(children.get(net, []), key=lambda n: (n.prefixlen, n.network_address)):
         result.append(child)
-        result.extend(get_all_descendants(child, children))
+        result.extend(get_descendants(child, children))
     return result
 
 
 def get_depth(net, parent_of: dict) -> int:
-    """Возвращает глубину вложенности подсети (0 = корень)."""
-    depth = 0
-    current = net
-    while parent_of.get(current) is not None:
-        current = parent_of[current]
+    depth, cur = 0, net
+    while parent_of.get(cur) is not None:
+        cur = parent_of[cur]
         depth += 1
     return depth
 
 
-def build_groups(roots, children, parent_of) -> list[dict]:
-    """
-    Формирует список групп.
-    Каждая группа: {'root': net, 'members': [net, ...]}
-    """
+def build_groups(roots, children, parent_of) -> list:
     groups = []
     for root in sorted(roots, key=lambda n: (n.prefixlen, n.network_address)):
-        members = [root] + get_all_descendants(root, children)
+        members = [root] + get_descendants(root, children)
         groups.append({"root": root, "members": members})
     return groups
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Вывод в Excel
+# Excel
 # ──────────────────────────────────────────────────────────────────────────────
 
-COLORS = [
-    "D9EAD3",  # light green  — depth 0
-    "C9DAF8",  # light blue   — depth 1
-    "FCE5CD",  # light orange — depth 2
-    "EAD1DC",  # light pink   — depth 3
-    "FFF2CC",  # light yellow — depth 4
-]
+def _copy_unique_sheet(wb_dst, source_xlsx: str, sheet_name: str):
+    """Копирует лист уникальных подсетей из source_xlsx в wb_dst."""
+    try:
+        wb_src = openpyxl.load_workbook(source_xlsx, read_only=True, data_only=True)
+        ws_src = wb_src[sheet_name]
+        ws_copy = wb_dst.create_sheet(title=sheet_name)
 
-THIN = Side(style="thin", color="888888")
-BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
+        # Шапка
+        h = ws_copy.cell(row=1, column=1,
+                          value="Уникальные подсети (исключены из группировки)")
+        h.font = Font(bold=True, color="FFFFFF")
+        h.fill = cell_fill("741B47")
+        h.alignment = Alignment(horizontal="center")
+        h.border = BORDER
+        ws_copy.column_dimensions["A"].width = 30
+
+        # Данные
+        r = 2
+        for row in ws_src.iter_rows(values_only=True):
+            for v in row:
+                if v is not None:
+                    ws_copy.cell(row=r, column=1, value=v).border = BORDER
+                    r += 1
+
+        wb_src.close()
+        print(f"  📋 Лист «{sheet_name}» скопирован в результирующий файл.")
+    except Exception as e:
+        print(f"  [!] Не удалось скопировать лист уникальных подсетей: {e}")
 
 
-def col_fill(hex_color: str) -> PatternFill:
-    return PatternFill("solid", fgColor=hex_color)
-
-
-def write_excel(groups: list[dict], parent_of: dict, output_path: str):
+def write_excel(groups: list, parent_of: dict, output_path: str,
+                excluded_nets: set, source_xlsx: str | None, unique_sheet_name: str | None):
     wb = openpyxl.Workbook()
-    # Удаляем дефолтный лист
     wb.remove(wb.active)
 
-    for idx, group in enumerate(groups, 1):
-        root = group["root"]
-        members = group["members"]
+    # 1. Лист "уникальные подсети" — первый (если есть)
+    if source_xlsx and unique_sheet_name and excluded_nets:
+        _copy_unique_sheet(wb, source_xlsx, unique_sheet_name)
 
-        # Название листа — адрес корневой подсети (слэш заменяем на _)
-        sheet_name = str(root).replace("/", "_")[:31]  # Excel limit 31 char
-        ws = wb.create_sheet(title=sheet_name)
-
-        # ── Заголовок листа ──────────────────────────────────────────────────
-        ws.merge_cells("A1:E1")
-        title_cell = ws["A1"]
-        title_cell.value = f"Группа {idx}: {root}"
-        title_cell.font = Font(bold=True, size=13, color="FFFFFF")
-        title_cell.fill = col_fill("274E13")
-        title_cell.alignment = Alignment(horizontal="center", vertical="center")
-        ws.row_dimensions[1].height = 22
-
-        # ── Заголовки колонок ─────────────────────────────────────────────────
-        headers = ["#", "Подсеть", "Маска (prefix)", "Broadcast", "Кол-во хостов"]
-        for col, h in enumerate(headers, 1):
-            cell = ws.cell(row=2, column=col, value=h)
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = col_fill("38761D")
-            cell.alignment = Alignment(horizontal="center")
-            cell.border = BORDER
-
-        # ── Данные ────────────────────────────────────────────────────────────
-        for row_i, net in enumerate(members, 1):
-            depth = get_depth(net, parent_of)
-            fill_color = COLORS[min(depth, len(COLORS) - 1)]
-            indent = "  " * depth
-
-            num_hosts = net.num_addresses - 2 if net.prefixlen < 31 else net.num_addresses
-
-            values = [
-                row_i,
-                indent + str(net),
-                f"/{net.prefixlen}  ({net.netmask})",
-                str(net.broadcast_address),
-                num_hosts,
-            ]
-            for col, val in enumerate(values, 1):
-                cell = ws.cell(row=row_i + 2, column=col, value=val)
-                cell.fill = col_fill(fill_color)
-                cell.alignment = Alignment(horizontal="left" if col == 2 else "center",
-                                           vertical="center")
-                cell.border = BORDER
-
-        # ── Ширина колонок ───────────────────────────────────────────────────
-        ws.column_dimensions["A"].width = 6
-        ws.column_dimensions["B"].width = 26
-        ws.column_dimensions["C"].width = 22
-        ws.column_dimensions["D"].width = 18
-        ws.column_dimensions["E"].width = 16
-
-    # ── Сводный лист "Все подсети" ──────────────────────────────────────────
-    ws_all = wb.create_sheet(title="Все подсети", index=0)
+    # 2. Сводный лист "Все подсети"
+    ws_all = wb.create_sheet(title="Все подсети")
     ws_all.merge_cells("A1:F1")
-    hdr = ws_all["A1"]
-    hdr.value = "Сводная таблица всех подсетей"
-    hdr.font = Font(bold=True, size=13, color="FFFFFF")
-    hdr.fill = col_fill("1C4587")
-    hdr.alignment = Alignment(horizontal="center", vertical="center")
+    t = ws_all["A1"]
+    t.value = "Сводная таблица всех подсетей"
+    t.font = Font(bold=True, size=13, color="FFFFFF")
+    t.fill = cell_fill("1C4587")
+    t.alignment = Alignment(horizontal="center", vertical="center")
     ws_all.row_dimensions[1].height = 22
 
-    col_headers = ["#", "Группа (корень)", "Подсеть", "Prefix", "Broadcast", "Кол-во хостов"]
-    for c, h in enumerate(col_headers, 1):
-        cell = ws_all.cell(row=2, column=c, value=h)
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = col_fill("1155CC")
-        cell.alignment = Alignment(horizontal="center")
-        cell.border = BORDER
+    for col, hdr in enumerate(
+            ["#", "Группа (корень)", "Подсеть", "Prefix", "Broadcast", "Кол-во хостов"], 1):
+        styled_cell(ws_all, 2, col, hdr, bg="1155CC", fg="FFFFFF", bold=True)
 
     global_row = 3
-    for idx, group in enumerate(groups, 1):
+    for group in groups:
         root = group["root"]
         for net in group["members"]:
             depth = get_depth(net, parent_of)
-            fill_color = COLORS[min(depth, len(COLORS) - 1)]
+            bg = DEPTH_COLORS[min(depth, len(DEPTH_COLORS) - 1)]
             num_hosts = net.num_addresses - 2 if net.prefixlen < 31 else net.num_addresses
-            row_vals = [global_row - 2, str(root), "  " * depth + str(net),
-                        f"/{net.prefixlen}", str(net.broadcast_address), num_hosts]
-            for c, v in enumerate(row_vals, 1):
-                cell = ws_all.cell(row=global_row, column=c, value=v)
-                cell.fill = col_fill(fill_color)
-                cell.alignment = Alignment(horizontal="left" if c in (2, 3) else "center")
-                cell.border = BORDER
+            vals = [global_row - 2, str(root), "  " * depth + str(net),
+                    f"/{net.prefixlen}", str(net.broadcast_address), num_hosts]
+            for col, val in enumerate(vals, 1):
+                styled_cell(ws_all, global_row, col, val, bg=bg,
+                             halign="left" if col in (2, 3) else "center")
             global_row += 1
 
-    ws_all.column_dimensions["A"].width = 6
-    ws_all.column_dimensions["B"].width = 22
-    ws_all.column_dimensions["C"].width = 26
-    ws_all.column_dimensions["D"].width = 10
-    ws_all.column_dimensions["E"].width = 18
-    ws_all.column_dimensions["F"].width = 16
+    for col, w in zip("ABCDEF", [6, 22, 26, 10, 18, 16]):
+        ws_all.column_dimensions[col].width = w
+
+    # 3. Листы по группам
+    for idx, group in enumerate(groups, 1):
+        root, members = group["root"], group["members"]
+        ws = wb.create_sheet(title=str(root).replace("/", "_")[:31])
+
+        ws.merge_cells("A1:E1")
+        t = ws["A1"]
+        t.value = f"Группа {idx}: {root}"
+        t.font = Font(bold=True, size=13, color="FFFFFF")
+        t.fill = cell_fill("274E13")
+        t.alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[1].height = 22
+
+        for col, hdr in enumerate(
+                ["#", "Подсеть", "Маска (prefix)", "Broadcast", "Кол-во хостов"], 1):
+            styled_cell(ws, 2, col, hdr, bg="38761D", fg="FFFFFF", bold=True)
+
+        for row_i, net in enumerate(members, 1):
+            depth = get_depth(net, parent_of)
+            bg = DEPTH_COLORS[min(depth, len(DEPTH_COLORS) - 1)]
+            num_hosts = net.num_addresses - 2 if net.prefixlen < 31 else net.num_addresses
+            vals = [row_i, "  " * depth + str(net),
+                    f"/{net.prefixlen}  ({net.netmask})",
+                    str(net.broadcast_address), num_hosts]
+            for col, val in enumerate(vals, 1):
+                styled_cell(ws, row_i + 2, col, val, bg=bg,
+                             halign="left" if col == 2 else "center")
+
+        for col, w in zip("ABCDE", [6, 26, 22, 18, 16]):
+            ws.column_dimensions[col].width = w
 
     wb.save(output_path)
     print(f"  ✅ Excel сохранён: {output_path}")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Вывод в консоль / текстовый файл
+# Консольный вывод
 # ──────────────────────────────────────────────────────────────────────────────
 
-def print_groups(groups: list[dict], parent_of: dict, output_txt: str | None = None):
+def print_groups(groups: list, parent_of: dict, txt_path: str | None = None):
     lines = []
-    sep = "=" * 60
-
+    sep = "=" * 64
     for idx, group in enumerate(groups, 1):
         root = group["root"]
-        lines.append(sep)
-        lines.append(f"ГРУППА {idx}: {root}")
-        lines.append(sep)
-        lines.append(f"  {'#':<4} {'Подсеть':<22} {'Маска':<18} {'Broadcast':<18} Хостов")
-        lines.append(f"  {'-'*4} {'-'*22} {'-'*18} {'-'*18} ------")
+        lines += [sep, f"ГРУППА {idx}: {root}", sep,
+                  f"  {'#':<4} {'Подсеть':<24} {'Маска':<20} {'Broadcast':<18} Хостов",
+                  f"  {'-'*4} {'-'*24} {'-'*20} {'-'*18} ------"]
         for i, net in enumerate(group["members"], 1):
             depth = get_depth(net, parent_of)
-            indent = "  " * depth
             num_hosts = net.num_addresses - 2 if net.prefixlen < 31 else net.num_addresses
             lines.append(
-                f"  {i:<4} {indent + str(net):<22} /{net.prefixlen:<4} ({net.netmask}){'':<6}"
+                f"  {i:<4} {'  '*depth + str(net):<24} "
+                f"/{net.prefixlen:<3}({net.netmask}){'':>4}"
                 f" {str(net.broadcast_address):<18} {num_hosts}"
             )
         lines.append("")
-
     output = "\n".join(lines)
     print(output)
-
-    if output_txt:
-        Path(output_txt).write_text(output, encoding="utf-8")
-        print(f"  ✅ Текстовый отчёт сохранён: {output_txt}")
+    if txt_path:
+        Path(txt_path).write_text(output, encoding="utf-8")
+        print(f"  ✅ Текстовый отчёт: {txt_path}")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -283,36 +320,68 @@ def main():
         sys.exit(1)
 
     input_file = sys.argv[1]
-    output_file = sys.argv[2] if len(sys.argv) > 2 else None
+    output_file = sys.argv[2] if len(sys.argv) > 2 else (
+        Path(input_file).stem + ("_grouped.xlsx" if EXCEL_AVAILABLE else "_grouped.txt")
+    )
 
-    # Определяем формат вывода
-    if output_file is None:
-        output_file = Path(input_file).stem + "_grouped.xlsx" if EXCEL_AVAILABLE else Path(input_file).stem + "_grouped.txt"
+    # ── Ищем лист "уникальные подсети" ───────────────────────────────────────
+    excluded_nets: set = set()
+    source_xlsx: str | None = None
+    unique_sheet_name: str | None = None
 
-    print(f"\n📂 Читаем файл: {input_file}")
-    networks = load_subnets(input_file)
-    print(f"  Загружено подсетей: {len(networks)}")
+    candidates = []
+    if str(output_file).endswith(".xlsx"):
+        candidates.append(str(output_file))
+    candidates.append(str(Path(input_file).with_suffix(".xlsx")))
+    for sibling in sorted(Path(input_file).parent.glob("*.xlsx")):
+        candidates.append(str(sibling))
+
+    for candidate in candidates:
+        nets, sheet_name = load_unique_subnets_xlsx(candidate)
+        if nets:
+            excluded_nets = nets
+            source_xlsx = candidate
+            unique_sheet_name = sheet_name
+            print(f"  📂 Файл с исключениями: {candidate}")
+            break
+
+    if not excluded_nets:
+        print("  ℹ️  Лист «уникальные подсети» не найден — исключений не будет.")
+
+    # ── Загрузка всех подсетей ────────────────────────────────────────────────
+    print(f"\n📂 Читаем: {input_file}")
+    all_networks = load_subnets_txt(input_file)
+    print(f"  Всего подсетей: {len(all_networks)}")
+
+    if excluded_nets:
+        networks = [n for n in all_networks if n not in excluded_nets]
+        print(f"  Исключено:      {len(all_networks) - len(networks)}")
+        print(f"  К группировке: {len(networks)}")
+    else:
+        networks = all_networks
 
     if not networks:
         print("  Нет подсетей для обработки.")
         sys.exit(0)
 
+    # ── Иерархия и группы ────────────────────────────────────────────────────
     print("🔍 Строим иерархию...")
     roots, children, parent_of = build_hierarchy(networks)
     groups = build_groups(roots, children, parent_of)
-    print(f"  Найдено групп (корневых подсетей): {len(groups)}")
+    print(f"  Групп: {len(groups)}")
 
-    if output_file.endswith(".xlsx"):
+    # ── Вывод ─────────────────────────────────────────────────────────────────
+    out = str(output_file)
+    if out.endswith(".xlsx"):
         if not EXCEL_AVAILABLE:
-            print("  ⚠️  openpyxl не установлен. Установите: pip install openpyxl")
-            txt_out = output_file.replace(".xlsx", ".txt")
-            print_groups(groups, parent_of, txt_out)
+            print("  ⚠️  Установите openpyxl: pip install openpyxl")
+            print_groups(groups, parent_of, out.replace(".xlsx", ".txt"))
         else:
-            print(f"📊 Генерируем Excel: {output_file}")
-            write_excel(groups, parent_of, output_file)
+            print(f"📊 Генерируем: {out}")
+            write_excel(groups, parent_of, out, excluded_nets, source_xlsx, unique_sheet_name)
             print_groups(groups, parent_of)
     else:
-        print_groups(groups, parent_of, output_file)
+        print_groups(groups, parent_of, out)
 
 
 if __name__ == "__main__":
